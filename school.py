@@ -2,6 +2,7 @@
 import os
 import sqlite3
 import secrets
+import logging
 from datetime import date
 from functools import wraps
 
@@ -12,8 +13,11 @@ from flask import (
 from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
+
+# نمایش گزارش تک‌تک درخواست‌ها در کنسول غیرفعال می‌شود.
+logging.getLogger("werkzeug").setLevel(logging.ERROR)
 app.secret_key = os.environ.get("SECRET_KEY", secrets.token_hex(32))
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "school.db")
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "school_test.db")  # دیتابیس جداگانه برای آزمایش محلی
 
 ROLES = {
     "admin": "مدیر",
@@ -96,22 +100,7 @@ def init_db():
     ON attendance(student_id);
     """)
 
-    admin = conn.execute(
-        "SELECT id FROM users WHERE role='admin' LIMIT 1"
-    ).fetchone()
-
-    if not admin:
-        conn.execute(
-            """INSERT INTO users(username,password,full_name,role)
-            VALUES(?,?,?,'admin')""",
-            (
-                os.environ.get("ADMIN_USERNAME", "admin"),
-                generate_password_hash(
-                    os.environ.get("ADMIN_PASSWORD", "ChangeMe123!")
-                ),
-                "مدیر سامانه"
-            )
-        )
+    # مدیر پیش‌فرض ساخته نمی‌شود؛ اولین حساب از مسیر /setup مدیر خواهد شد.
 
     conn.commit()
     conn.close()
@@ -265,6 +254,12 @@ def render(title, template, **kwargs):
 
 # ---------------- صفحه اصلی و ورود ----------------
 
+@app.route("/favicon.ico")
+def favicon():
+    # جلوگیری از خطای 404 آیکون مرورگر
+    return "", 204
+
+
 @app.route("/")
 def home():
     return redirect(url_for("dashboard") if get_user()
@@ -273,6 +268,11 @@ def home():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    # اگر هنوز هیچ حسابی وجود ندارد، اولین بازدیدکننده را به ساخت مدیر هدایت کن.
+    user_count = db().execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    if user_count == 0:
+        return redirect(url_for("setup"))
+
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
@@ -285,7 +285,7 @@ def login():
             session["uid"] = u["id"]
             session["csrf"] = secrets.token_hex(32)
             return redirect(url_for("dashboard"))
-        flash("نام کاربری یا رمز عبور اشتباه است.")
+        # پیام خطای ورود نمایش داده نمی‌شود.
 
     return render("ورود", """
     <div class="card" style="max-width:460px;margin:35px auto">
@@ -298,9 +298,72 @@ def login():
     <input name="password" type="password" required autocomplete="current-password">
     <button style="width:100%">ورود</button>
     </form>
-    <p class="muted">ثبت‌نام معلم با کد مدیر انجام می‌شود.</p>
+    <p class="muted">ثبت‌نام معلم با کد یک‌بارمصرف مدیر انجام می‌شود.</p>
     <a class="btn gray" href="{{ url_for('teacher_register') }}">ثبت‌نام معلم</a>
     </div>
+    """)
+
+
+@app.route("/setup", methods=["GET", "POST"])
+def setup():
+    conn = db()
+    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] != 0:
+        return render("راه‌اندازی بسته است", """
+        <div class="card"><h2>راه‌اندازی اولیه قبلاً انجام شده است.</h2>
+        <p>ساخت حساب مدیر جدید از این صفحه امکان‌پذیر نیست.</p>
+        <a class="btn" href="{{ url_for('login') }}">رفتن به صفحه ورود</a></div>
+        """), 403
+
+    if request.method == "POST":
+        name = request.form.get("full_name", "").strip()
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        confirm = request.form.get("confirm_password", "")
+
+        if not name or not username or len(password) < 10:
+            flash("نام و نام کاربری را وارد کن؛ رمز باید حداقل ۱۰ نویسه باشد.")
+        elif password != confirm:
+            flash("تکرار رمز عبور با رمز اصلی یکسان نیست.")
+        else:
+            try:
+                # قفل نوشتن مانع مدیر شدن هم‌زمان دو ثبت‌نام‌کننده می‌شود.
+                conn.execute("BEGIN IMMEDIATE")
+                count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+                if count != 0:
+                    conn.rollback()
+                    return render("راه‌اندازی بسته است", """
+                    <div class="card"><h2>حساب مدیر قبلاً ساخته شده است.</h2>
+                    <a class="btn" href="{{ url_for('login') }}">ورود</a></div>
+                    """), 403
+                cur = conn.execute(
+                    "INSERT INTO users(username,password,full_name,role) VALUES(?,?,?,'admin')",
+                    (username, generate_password_hash(password), name)
+                )
+                conn.commit()
+                session.clear()
+                session["uid"] = cur.lastrowid
+                session["csrf"] = secrets.token_hex(32)
+                flash("حساب مدیر با موفقیت ساخته شد.")
+                return redirect(url_for("dashboard"))
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                flash("این نام کاربری قبلاً ثبت شده است.")
+            except Exception:
+                conn.rollback()
+                raise
+
+    return render("راه‌اندازی اولیه", """
+    <div class="card" style="max-width:500px;margin:25px auto">
+    <h2>ساخت اولین حساب مدیر</h2>
+    <p class="muted">این فرم فقط تا قبل از ساخته‌شدن اولین حساب فعال است. پس از ثبت، برای همیشه بسته می‌شود.</p>
+    <form method="post">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>نام و نام خانوادگی</label><input name="full_name" required maxlength="120">
+    <label>نام کاربری مدیر</label><input name="username" required maxlength="80" autocomplete="username">
+    <label>رمز عبور (حداقل ۱۰ نویسه)</label><input name="password" type="password" minlength="10" required autocomplete="new-password">
+    <label>تکرار رمز عبور</label><input name="confirm_password" type="password" minlength="10" required autocomplete="new-password">
+    <button style="width:100%">ساخت حساب مدیر و ورود</button>
+    </form></div>
     """)
 
 
