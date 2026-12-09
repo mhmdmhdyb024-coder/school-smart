@@ -782,7 +782,9 @@ def not_found(error):
         "<div class='card'><h2>صفحه موردنظر پیدا نشد.</h2></div>"), 404
 
 
+# ایجاد جدول‌ها هنگام بارگذاری برنامه؛ برای اجرای محلی و Gunicorn
+init_db()
+
 if __name__ == "__main__":
-    init_db()
     port = int(os.environ.get("PORT", "8000"))
     app.run(host="127.0.0.1", port=port, debug=False)
