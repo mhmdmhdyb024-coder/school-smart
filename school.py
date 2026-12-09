@@ -1,0 +1,788 @@
+
+import os
+import sqlite3
+import secrets
+from datetime import date
+from functools import wraps
+
+from flask import (
+    Flask, request, redirect, url_for, session,
+    flash, g, render_template_string, abort
+)
+from werkzeug.security import generate_password_hash, check_password_hash
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY", secrets.token_hex(32))
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "school.db")
+
+ROLES = {
+    "admin": "مدیر",
+    "teacher": "معلم",
+    "supervisor": "ناظم",
+    "student": "دانش‌آموز",
+    "parent": "والدین"
+}
+
+# ---------------- پایگاه داده ----------------
+
+def db():
+    if "db" not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = sqlite3.Row
+        g.db.execute("PRAGMA foreign_keys=ON")
+    return g.db
+
+
+@app.teardown_appcontext
+def close_db(error=None):
+    conn = g.pop("db", None)
+    if conn:
+        conn.close()
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS users(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL,
+        full_name TEXT NOT NULL,
+        role TEXT NOT NULL,
+        student_id INTEGER REFERENCES users(id),
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS teacher_codes(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        code TEXT UNIQUE NOT NULL,
+        used INTEGER DEFAULT 0,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS grades(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        student_id INTEGER NOT NULL REFERENCES users(id),
+        teacher_id INTEGER NOT NULL REFERENCES users(id),
+        subject TEXT NOT NULL,
+        score REAL NOT NULL,
+        note TEXT DEFAULT '',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS attendance(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        student_id INTEGER NOT NULL REFERENCES users(id),
+        teacher_id INTEGER NOT NULL REFERENCES users(id),
+        day TEXT NOT NULL,
+        status TEXT NOT NULL,
+        note TEXT DEFAULT '',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS news(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        author_id INTEGER NOT NULL REFERENCES users(id),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_grades_student
+    ON grades(student_id);
+
+    CREATE INDEX IF NOT EXISTS idx_attendance_student
+    ON attendance(student_id);
+    """)
+
+    admin = conn.execute(
+        "SELECT id FROM users WHERE role='admin' LIMIT 1"
+    ).fetchone()
+
+    if not admin:
+        conn.execute(
+            """INSERT INTO users(username,password,full_name,role)
+            VALUES(?,?,?,'admin')""",
+            (
+                os.environ.get("ADMIN_USERNAME", "admin"),
+                generate_password_hash(
+                    os.environ.get("ADMIN_PASSWORD", "ChangeMe123!")
+                ),
+                "مدیر سامانه"
+            )
+        )
+
+    conn.commit()
+    conn.close()
+
+
+# ---------------- امنیت و ورود ----------------
+
+def get_user():
+    uid = session.get("uid")
+    if not uid:
+        return None
+    return db().execute(
+        "SELECT * FROM users WHERE id=?", (uid,)
+    ).fetchone()
+
+
+@app.before_request
+def csrf_protection():
+    if request.method == "POST":
+        token = session.get("csrf")
+        submitted = request.form.get("csrf", "")
+        if not token or not secrets.compare_digest(token, submitted):
+            abort(400, "درخواست نامعتبر است. صفحه را تازه‌سازی کنید.")
+
+
+@app.context_processor
+def inject_globals():
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_hex(32)
+    return {
+        "csrf": session["csrf"],
+        "user": get_user(),
+        "roles": ROLES,
+        "today": date.today().isoformat()
+    }
+
+
+def login_required(*allowed):
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            user = get_user()
+            if not user:
+                return redirect(url_for("login"))
+            if allowed and user["role"] not in allowed:
+                abort(403)
+            return func(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+# ---------------- قالب مشترک ----------------
+
+BASE = """
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#123c2c">
+<title>{{ title }} | مدرسه هوشمند</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;600;700;800&display=swap');
+:root{
+--green:#174d37;--green2:#28754e;--gold:#dfb947;
+--bg:#f2f6f2;--text:#203329;--muted:#758279;
+--border:#e2eae3;--white:#fff
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);
+font-family:Vazirmatn,Tahoma,sans-serif}
+header{
+background:linear-gradient(120deg,#103a29,#28754e);
+color:white;padding:17px 5%;display:flex;justify-content:space-between;
+align-items:center;gap:15px;flex-wrap:wrap;box-shadow:0 5px 20px #0001
+}
+.brand{font-size:19px;font-weight:800}
+.brand small{display:block;font-size:11px;color:#d5e9d9;font-weight:400}
+nav{display:flex;gap:14px;flex-wrap:wrap}
+nav a{color:white;text-decoration:none;font-size:13px}
+.container{width:min(1120px,93%);margin:28px auto;min-height:65vh}
+.hero{background:linear-gradient(120deg,#174d37,#287a50);
+color:white;padding:27px;border-radius:20px;margin-bottom:20px}
+.hero h1{margin:0 0 8px;font-size:24px}
+.hero p{margin:0;color:#e3eee5}
+.card{background:white;border:1px solid var(--border);
+border-radius:17px;padding:21px;margin-bottom:17px;
+box-shadow:0 7px 25px #173c2910}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:15px}
+.stat{background:#f7faf7;border:1px solid var(--border);
+border-radius:14px;padding:17px}
+.stat strong{display:block;font-size:25px;color:var(--green)}
+.stat span{font-size:13px;color:var(--muted)}
+h2{font-size:19px;margin-top:0}
+input,select,textarea{
+width:100%;padding:12px;border:1px solid #dce5dc;
+border-radius:10px;font:inherit;margin:6px 0 13px;background:white
+}
+textarea{min-height:90px}
+label{font-size:13px;font-weight:600}
+button,.btn{background:var(--green2);color:white;border:0;
+border-radius:10px;padding:11px 17px;font:inherit;font-size:13px;
+cursor:pointer;text-decoration:none;display:inline-block}
+button:hover,.btn:hover{background:var(--green)}
+.gold{background:#a77c18}
+.gray{background:#65746b}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:right;padding:11px;border-bottom:1px solid var(--border)}
+th{background:#f4f8f4}
+.muted{font-size:13px;color:var(--muted)}
+.flash{background:#e9f5eb;padding:12px;border-radius:10px;margin-bottom:12px}
+footer{text-align:center;color:var(--muted);font-size:12px;padding:25px}
+@media(max-width:600px){
+header{padding:15px 4%}.container{width:95%;margin:17px auto}
+.card{padding:15px}.hero h1{font-size:20px}
+table{font-size:11px}th,td{padding:8px}
+}
+</style>
+</head>
+<body>
+<header>
+<div class="brand">🏫 مدرسه هوشمند
+<small>سامانه یکپارچه مدیریت آموزشی</small></div>
+<nav>
+{% if user %}
+<a href="{{ url_for('dashboard') }}">داشبورد</a>
+<a href="{{ url_for('change_password') }}">تغییر رمز</a>
+<a href="{{ url_for('logout') }}">خروج</a>
+{% else %}
+<a href="{{ url_for('login') }}">ورود</a>
+<a href="{{ url_for('teacher_register') }}">ثبت‌نام معلم</a>
+{% endif %}
+</nav>
+</header>
+<main class="container">
+{% for message in get_flashed_messages() %}
+<div class="flash">{{ message }}</div>
+{% endfor %}
+{{ content|safe }}
+</main>
+<footer>سامانه مدیریت مدرسه هوشمند | طراح: محمد مهدی عباسی</footer>
+</body>
+</html>
+"""
+
+
+def render(title, template, **kwargs):
+    content = render_template_string(template, **kwargs)
+    return render_template_string(BASE, title=title, content=content)
+
+
+# ---------------- صفحه اصلی و ورود ----------------
+
+@app.route("/")
+def home():
+    return redirect(url_for("dashboard") if get_user()
+                    else url_for("login"))
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        u = db().execute(
+            "SELECT * FROM users WHERE username=?", (username,)
+        ).fetchone()
+
+        if u and check_password_hash(u["password"], password):
+            session.clear()
+            session["uid"] = u["id"]
+            session["csrf"] = secrets.token_hex(32)
+            return redirect(url_for("dashboard"))
+        flash("نام کاربری یا رمز عبور اشتباه است.")
+
+    return render("ورود", """
+    <div class="card" style="max-width:460px;margin:35px auto">
+    <h2>ورود به سامانه مدرسه</h2>
+    <form method="post">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>نام کاربری</label>
+    <input name="username" required autocomplete="username">
+    <label>رمز عبور</label>
+    <input name="password" type="password" required autocomplete="current-password">
+    <button style="width:100%">ورود</button>
+    </form>
+    <p class="muted">ثبت‌نام معلم با کد مدیر انجام می‌شود.</p>
+    <a class="btn gray" href="{{ url_for('teacher_register') }}">ثبت‌نام معلم</a>
+    </div>
+    """)
+
+
+@app.route("/logout")
+@login_required()
+def logout():
+    session.clear()
+    flash("با موفقیت خارج شدی.")
+    return redirect(url_for("login"))
+
+
+@app.route("/change-password", methods=["GET", "POST"])
+@login_required()
+def change_password():
+    if request.method == "POST":
+        old = request.form.get("old_password", "")
+        new = request.form.get("new_password", "")
+        u = get_user()
+        if not check_password_hash(u["password"], old):
+            flash("رمز فعلی اشتباه است.")
+        elif len(new) < 10:
+            flash("رمز جدید باید حداقل ۱۰ نویسه داشته باشد.")
+        else:
+            db().execute(
+                "UPDATE users SET password=? WHERE id=?",
+                (generate_password_hash(new), u["id"])
+            )
+            db().commit()
+            flash("رمز عبور تغییر کرد.")
+            return redirect(url_for("dashboard"))
+
+    return render("تغییر رمز", """
+    <div class="card">
+    <h2>تغییر رمز عبور</h2>
+    <form method="post">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>رمز فعلی</label><input type="password" name="old_password" required>
+    <label>رمز جدید (حداقل ۱۰ نویسه)</label><input type="password" name="new_password" minlength="10" required>
+    <button>تغییر رمز</button>
+    </form></div>
+    """)
+
+
+# ---------------- پنل مدیریت کاربران ----------------
+
+@app.route("/users", methods=["GET", "POST"])
+@login_required("admin")
+def users():
+    conn = db()
+    students = conn.execute(
+        "SELECT id,full_name FROM users WHERE role='student' ORDER BY full_name"
+    ).fetchall()
+
+    if request.method == "POST":
+        name = request.form.get("full_name", "").strip()
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        role = request.form.get("role", "")
+        linked = request.form.get("student_id", "").strip()
+
+        if not name or not username or len(password) < 10 or role not in ROLES:
+            flash("اطلاعات نامعتبر است؛ رمز باید حداقل ۱۰ نویسه باشد.")
+        else:
+            student_id = None
+            if role == "parent" and linked:
+                s = conn.execute(
+                    "SELECT id FROM users WHERE id=? AND role='student'",
+                    (linked,)
+                ).fetchone()
+                if not s:
+                    flash("دانش‌آموز انتخاب‌شده معتبر نیست.")
+                    return redirect(url_for("users"))
+                student_id = s["id"]
+
+            try:
+                conn.execute(
+                    """INSERT INTO users(username,password,full_name,role,student_id)
+                    VALUES(?,?,?,?,?)""",
+                    (username, generate_password_hash(password),
+                     name, role, student_id)
+                )
+                conn.commit()
+                flash("حساب کاربری ساخته شد.")
+            except sqlite3.IntegrityError:
+                flash("این نام کاربری قبلاً ثبت شده است.")
+
+        return redirect(url_for("users"))
+
+    all_users = conn.execute(
+        """SELECT u.*,s.full_name AS student_name
+        FROM users u LEFT JOIN users s ON u.student_id=s.id
+        ORDER BY u.id DESC"""
+    ).fetchall()
+
+    return render("مدیریت کاربران", """
+    <div class="hero"><h1>مدیریت کاربران</h1>
+    <p>ساخت حساب برای اعضای مدرسه</p></div>
+    <div class="card">
+    <h2>ایجاد حساب جدید</h2>
+    <form method="post">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>نام کامل</label><input name="full_name" required>
+    <label>نام کاربری</label><input name="username" required>
+    <label>رمز اولیه (حداقل ۱۰ نویسه)</label>
+    <input name="password" type="password" minlength="10" required>
+    <label>نقش</label>
+    <select name="role">
+    {% for key,label in roles.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}
+    </select>
+    <label>دانش‌آموز مرتبط با حساب والدین</label>
+    <select name="student_id"><option value="">بدون اتصال</option>
+    {% for s in students %}<option value="{{ s.id }}">{{ s.full_name }} - شناسه {{ s.id }}</option>{% endfor %}
+    </select>
+    <button>ایجاد حساب</button>
+    </form></div>
+    <div class="card"><h2>فهرست کاربران</h2>
+    <table><tr><th>شناسه</th><th>نام</th><th>نام کاربری</th><th>نقش</th><th>دانش‌آموز مرتبط</th></tr>
+    {% for u in all_users %}
+    <tr><td>{{ u.id }}</td><td>{{ u.full_name }}</td>
+    <td>{{ u.username }}</td><td>{{ roles[u.role] }}</td>
+    <td>{{ u.student_name or '—' }}</td></tr>
+    {% endfor %}</table></div>
+    """, students=students, all_users=all_users)
+
+
+# ---------------- کد ثبت‌نام معلم ----------------
+
+@app.route("/codes", methods=["GET", "POST"])
+@login_required("admin")
+def codes():
+    conn = db()
+    if request.method == "POST":
+        code = secrets.token_urlsafe(12)
+        conn.execute("INSERT INTO teacher_codes(code) VALUES(?)", (code,))
+        conn.commit()
+        flash("کد جدید: " + code)
+
+    items = conn.execute(
+        "SELECT * FROM teacher_codes ORDER BY id DESC"
+    ).fetchall()
+
+    return render("کدهای معلم", """
+    <div class="card"><h2>ساخت کد یک‌بارمصرف</h2>
+    <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}">
+    <button>ساخت کد</button></form></div>
+    <div class="card"><h2>کدهای ثبت‌نام</h2>
+    <table><tr><th>کد</th><th>وضعیت</th><th>تاریخ</th></tr>
+    {% for c in items %}<tr><td dir="ltr">{{ c.code }}</td>
+    <td>{{ 'استفاده شده' if c.used else 'استفاده نشده' }}</td>
+    <td>{{ c.created_at }}</td></tr>{% endfor %}
+    </table></div>
+    """, items=items)
+
+
+@app.route("/teacher-register", methods=["GET", "POST"])
+def teacher_register():
+    conn = db()
+    if request.method == "POST":
+        name = request.form.get("full_name", "").strip()
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        code = request.form.get("code", "").strip()
+
+        c = conn.execute(
+            "SELECT * FROM teacher_codes WHERE code=? AND used=0",
+            (code,)
+        ).fetchone()
+
+        if not c:
+            flash("کد نامعتبر یا استفاده‌شده است.")
+        elif not name or not username or len(password) < 10:
+            flash("اطلاعات کامل نیست یا رمز کمتر از ۱۰ نویسه است.")
+        else:
+            try:
+                conn.execute(
+                    """INSERT INTO users(username,password,full_name,role)
+                    VALUES(?,?,?,'teacher')""",
+                    (username, generate_password_hash(password), name)
+                )
+                conn.execute(
+                    "UPDATE teacher_codes SET used=1 WHERE id=?",
+                    (c["id"],)
+                )
+                conn.commit()
+                flash("ثبت‌نام انجام شد؛ اکنون وارد شو.")
+                return redirect(url_for("login"))
+            except sqlite3.IntegrityError:
+                flash("این نام کاربری قبلاً انتخاب شده است.")
+
+    return render("ثبت‌نام معلم", """
+    <div class="card" style="max-width:480px;margin:auto">
+    <h2>ثبت‌نام معلم</h2>
+    <form method="post">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>نام کامل</label><input name="full_name" required>
+    <label>نام کاربری</label><input name="username" required>
+    <label>رمز عبور (حداقل ۱۰ نویسه)</label>
+    <input name="password" type="password" minlength="10" required>
+    <label>کد مدیر</label><input name="code" required>
+    <button>ثبت‌نام</button>
+    </form></div>
+    """)
+
+
+# ---------------- نمرات و حضور و غیاب ----------------
+
+@app.route("/grade/add", methods=["POST"])
+@login_required("admin", "teacher")
+def add_grade():
+    try:
+        sid = int(request.form.get("student_id", ""))
+        score = float(request.form.get("score", ""))
+    except ValueError:
+        flash("شناسه یا نمره نامعتبر است.")
+        return redirect(url_for("dashboard"))
+
+    subject = request.form.get("subject", "").strip()
+    note = request.form.get("note", "").strip()
+    student = db().execute(
+        "SELECT id FROM users WHERE id=? AND role='student'", (sid,)
+    ).fetchone()
+
+    if not student or not subject or not 0 <= score <= 20:
+        flash("اطلاعات نمره معتبر نیست.")
+    else:
+        db().execute(
+            """INSERT INTO grades(student_id,teacher_id,subject,score,note)
+            VALUES(?,?,?,?,?)""",
+            (sid, get_user()["id"], subject, score, note)
+        )
+        db().commit()
+        flash("نمره ثبت شد.")
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/attendance/add", methods=["POST"])
+@login_required("admin", "teacher", "supervisor")
+def add_attendance():
+    try:
+        sid = int(request.form.get("student_id", ""))
+        day = date.fromisoformat(request.form.get("day", ""))
+    except ValueError:
+        flash("شناسه یا تاریخ نامعتبر است.")
+        return redirect(url_for("dashboard"))
+
+    status = request.form.get("status", "")
+    note = request.form.get("note", "").strip()
+    allowed = ["حاضر", "غایب", "تأخیر", "غیبت موجه", "غیبت غیرموجه"]
+
+    student = db().execute(
+        "SELECT id FROM users WHERE id=? AND role='student'", (sid,)
+    ).fetchone()
+
+    if not student or status not in allowed:
+        flash("اطلاعات حضور و غیاب معتبر نیست.")
+    else:
+        db().execute(
+            """INSERT INTO attendance(student_id,teacher_id,day,status,note)
+            VALUES(?,?,?,?,?)""",
+            (sid, get_user()["id"], day.isoformat(), status, note)
+        )
+        db().commit()
+        flash("حضور و غیاب ثبت شد.")
+    return redirect(url_for("dashboard"))
+
+
+# ---------------- کارنامه ----------------
+
+def report(student_id):
+    conn = db()
+    student = conn.execute(
+        "SELECT * FROM users WHERE id=? AND role='student'", (student_id,)
+    ).fetchone()
+    if not student:
+        abort(404)
+
+    grades = conn.execute(
+        """SELECT g.*,u.full_name AS teacher
+        FROM grades g JOIN users u ON u.id=g.teacher_id
+        WHERE g.student_id=? ORDER BY g.id DESC""", (student_id,)
+    ).fetchall()
+
+    attendance = conn.execute(
+        """SELECT * FROM attendance WHERE student_id=?
+        ORDER BY day DESC,id DESC""", (student_id,)
+    ).fetchall()
+
+    average = round(sum(x["score"] for x in grades) / len(grades), 2) if grades else None
+    level = (
+        "الماس" if average is not None and average >= 19 else
+        "طلایی" if average is not None and average >= 17 else
+        "نقره‌ای" if average is not None and average >= 14 else
+        "برنزی" if average is not None else "تعیین نشده"
+    )
+
+    return render("کارنامه", """
+    <div class="hero"><h1>کارنامه دانش‌آموز</h1>
+    <p>{{ student.full_name }}</p></div>
+    <div class="grid">
+    <div class="stat"><strong>{{ average if average is not none else '—' }}</strong><span>میانگین</span></div>
+    <div class="stat"><strong>{{ level }}</strong><span>سطح آموزشی</span></div>
+    <div class="stat"><strong>{{ grades|length }}</strong><span>تعداد نمرات</span></div>
+    </div>
+    <div class="card"><h2>نمرات</h2>
+    <table><tr><th>درس</th><th>نمره</th><th>توضیحات</th><th>تاریخ</th></tr>
+    {% for x in grades %}<tr><td>{{ x.subject }}</td><td>{{ x.score }}</td>
+    <td>{{ x.note or '—' }}</td><td>{{ x.created_at }}</td></tr>
+    {% else %}<tr><td colspan="4">نمره‌ای ثبت نشده است.</td></tr>{% endfor %}
+    </table></div>
+    <div class="card"><h2>حضور و غیاب</h2>
+    <table><tr><th>تاریخ</th><th>وضعیت</th><th>توضیحات</th></tr>
+    {% for x in attendance %}<tr><td>{{ x.day }}</td><td>{{ x.status }}</td>
+    <td>{{ x.note or '—' }}</td></tr>
+    {% else %}<tr><td colspan="3">موردی ثبت نشده است.</td></tr>{% endfor %}
+    </table></div>
+    """, student=student, grades=grades, attendance=attendance,
+    average=average, level=level)
+
+
+@app.route("/report/<int:student_id>")
+@login_required("admin", "teacher", "supervisor", "parent")
+def student_report(student_id):
+    u = get_user()
+    if u["role"] == "parent" and u["student_id"] != student_id:
+        abort(403)
+    return report(student_id)
+
+
+@app.route("/my-report")
+@login_required("student")
+def my_report():
+    return report(get_user()["id"])
+
+
+# ---------------- اخبار ----------------
+
+def news_html():
+    items = db().execute(
+        """SELECT n.*,u.full_name FROM news n
+        JOIN users u ON u.id=n.author_id ORDER BY n.id DESC LIMIT 30"""
+    ).fetchall()
+    return render_template_string("""
+    <div class="card"><h2>اخبار و اطلاعیه‌های مدرسه</h2>
+    {% for n in items %}
+    <article style="border-bottom:1px solid #eee;padding:12px 0">
+    <h3>{{ n.title }}</h3><p>{{ n.body }}</p>
+    <small class="muted">{{ n.full_name }} | {{ n.created_at }}</small>
+    </article>
+    {% else %}<p>هنوز خبری منتشر نشده است.</p>{% endfor %}
+    </div>
+    """, items=items)
+
+
+@app.route("/news", methods=["GET", "POST"])
+@login_required("admin")
+def news_page():
+    if request.method == "POST":
+        title = request.form.get("title", "").strip()
+        body = request.form.get("body", "").strip()
+        if title and body:
+            db().execute(
+                "INSERT INTO news(author_id,title,body) VALUES(?,?,?)",
+                (get_user()["id"], title, body)
+            )
+            db().commit()
+            flash("خبر منتشر شد.")
+        else:
+            flash("عنوان و متن خبر را وارد کن.")
+        return redirect(url_for("news_page"))
+
+    return render("اخبار", """
+    <div class="card"><h2>انتشار خبر</h2>
+    <form method="post">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>عنوان</label><input name="title" required>
+    <label>متن خبر</label><textarea name="body" required></textarea>
+    <button>انتشار</button>
+    </form></div>
+    {{ news|safe }}
+    """, news=news_html())
+
+
+# ---------------- داشبورد ----------------
+
+@app.route("/dashboard")
+@login_required()
+def dashboard():
+    u = get_user()
+    conn = db()
+
+    if u["role"] == "admin":
+        counts = {
+            ROLES[r]: conn.execute(
+                "SELECT COUNT(*) FROM users WHERE role=?", (r,)
+            ).fetchone()[0]
+            for r in ROLES
+        }
+        return render("پنل مدیریت", """
+        <div class="hero"><h1>پنل مدیریت مدرسه</h1>
+        <p>خوش آمدی، {{ u.full_name }}</p></div>
+        <div class="grid">
+        {% for k,v in counts.items() %}
+        <div class="stat"><strong>{{ v }}</strong><span>{{ k }}</span></div>
+        {% endfor %}
+        </div>
+        <div class="grid" style="margin-top:18px">
+        <div class="card"><h2>مدیریت کاربران</h2>
+        <a class="btn" href="{{ url_for('users') }}">ورود</a></div>
+        <div class="card"><h2>کدهای معلم</h2>
+        <a class="btn gold" href="{{ url_for('codes') }}">ورود</a></div>
+        <div class="card"><h2>اخبار</h2>
+        <a class="btn" href="{{ url_for('news_page') }}">ورود</a></div>
+        </div>{{ news|safe }}
+        """, u=u, counts=counts, news=news_html())
+
+    if u["role"] == "student":
+        return redirect(url_for("my_report"))
+
+    if u["role"] == "parent":
+        if not u["student_id"]:
+            return render("پنل والدین", """
+            <div class="card"><h2>هنوز دانش‌آموزی متصل نشده است.</h2>
+            <p>با مدیر مدرسه تماس بگیر.</p></div>""")
+        return redirect(url_for("student_report", student_id=u["student_id"]))
+
+    students = conn.execute(
+        "SELECT id,full_name,username FROM users WHERE role='student' ORDER BY full_name"
+    ).fetchall()
+
+    return render("پنل آموزشی", """
+    <div class="hero"><h1>پنل {{ role_name }}</h1>
+    <p>خوش آمدی، {{ u.full_name }}</p></div>
+    <div class="grid">
+    <div class="card"><h2>ثبت نمره</h2>
+    <form method="post" action="{{ url_for('add_grade') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>دانش‌آموز</label><select name="student_id" required>
+    {% for s in students %}<option value="{{ s.id }}">{{ s.full_name }}</option>{% endfor %}
+    </select>
+    <label>درس</label><input name="subject" required>
+    <label>نمره از ۲۰</label><input name="score" type="number" min="0" max="20" step="0.25" required>
+    <label>توضیحات</label><textarea name="note"></textarea>
+    <button>ثبت نمره</button></form></div>
+    <div class="card"><h2>ثبت حضور و غیاب</h2>
+    <form method="post" action="{{ url_for('add_attendance') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>دانش‌آموز</label><select name="student_id" required>
+    {% for s in students %}<option value="{{ s.id }}">{{ s.full_name }}</option>{% endfor %}
+    </select>
+    <label>تاریخ</label><input type="date" name="day" value="{{ today }}" required>
+    <label>وضعیت</label><select name="status">
+    <option>حاضر</option><option>غایب</option><option>تأخیر</option>
+    <option>غیبت موجه</option><option>غیبت غیرموجه</option>
+    </select>
+    <label>توضیحات</label><textarea name="note"></textarea>
+    <button>ثبت حضور و غیاب</button></form></div>
+    </div>
+    <div class="card"><h2>فهرست دانش‌آموزان</h2>
+    <table><tr><th>نام</th><th>نام کاربری</th><th>کارنامه</th></tr>
+    {% for s in students %}
+    <tr><td>{{ s.full_name }}</td><td>{{ s.username }}</td>
+    <td><a href="{{ url_for('student_report',student_id=s.id) }}">مشاهده</a></td></tr>
+    {% endfor %}</table></div>
+    {{ news|safe }}
+    """, u=u, role_name=ROLES[u["role"]], students=students, news=news_html())
+
+
+# ---------------- خطاها و شروع ----------------
+
+@app.errorhandler(403)
+def forbidden(error):
+    return render("دسترسی غیرمجاز",
+        "<div class='card'><h2>اجازه دسترسی به این بخش را نداری.</h2></div>"), 403
+
+
+@app.errorhandler(404)
+def not_found(error):
+    return render("صفحه پیدا نشد",
+        "<div class='card'><h2>صفحه موردنظر پیدا نشد.</h2></div>"), 404
+
+
+if __name__ == "__main__":
+    init_db()
+    port = int(os.environ.get("PORT", "8000"))
+    app.run(host="127.0.0.1", port=port, debug=False)
