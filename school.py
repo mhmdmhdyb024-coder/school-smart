@@ -3,6 +3,13 @@ import os
 import sqlite3
 import secrets
 import logging
+import io
+import uuid
+import requests
+import boto3
+from botocore.config import Config
+from werkzeug.utils import secure_filename
+from flask import send_file
 from datetime import date
 from functools import wraps
 
@@ -17,7 +24,18 @@ app = Flask(__name__)
 # نمایش گزارش تک‌تک درخواست‌ها در کنسول غیرفعال می‌شود.
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
 app.secret_key = os.environ.get("SECRET_KEY", secrets.token_hex(32))
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "school_test.db")  # دیتابیس جداگانه برای آزمایش محلی
+# اگر متغیرهای D1 تنظیم شوند، اطلاعات در Cloudflare D1 ذخیره می‌شود.
+# در اجرای محلی، در صورت نبود تنظیمات D1 از SQLite استفاده می‌شود.
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "school_test.db")
+USE_D1 = all(os.environ.get(k) for k in ("D1_WORKER_URL", "D1_WORKER_SECRET"))
+MAX_CONTENT_LENGTH = 100 * 1024 * 1024  # حداکثر ۱۰۰ مگابایت برای هر درخواست
+ALLOWED_MIME_TYPES = {
+    "image/jpeg", "image/png", "image/webp", "image/gif",
+    "video/mp4", "video/webm", "video/quicktime",
+    "audio/mpeg", "audio/mp4", "audio/aac", "audio/wav",
+    "audio/ogg", "audio/webm"
+}
+app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 
 ROLES = {
     "admin": "مدیر",
@@ -29,11 +47,75 @@ ROLES = {
 
 # ---------------- پایگاه داده ----------------
 
+class D1Row(dict):
+    """ردیفی با دسترسی هم به نام ستون و هم به شماره ستون، شبیه sqlite3.Row."""
+    def __init__(self, data):
+        super().__init__(data)
+        self._keys = list(data.keys())
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            key = self._keys[key]
+        return super().__getitem__(key)
+
+
+class D1Cursor:
+    def __init__(self, rows=None, meta=None):
+        self.rows = [D1Row(x) for x in (rows or [])]
+        meta = meta or {}
+        self.lastrowid = meta.get("last_row_id")
+        self.rowcount = meta.get("changes", 0)
+    def fetchone(self):
+        return self.rows.pop(0) if self.rows else None
+    def fetchall(self):
+        rows, self.rows = self.rows, []
+        return rows
+
+
+class D1Connection:
+    def __init__(self):
+        self.url = os.environ["D1_WORKER_URL"].rstrip("/") + "/query"
+        self.token = os.environ["D1_WORKER_SECRET"]
+        self.http = requests.Session()
+    def execute(self, sql, params=()):
+        # این دستورها مخصوص SQLite محلی هستند و در D1 لازم نیستند.
+        command = sql.strip().upper()
+        if command.startswith("PRAGMA") or command.startswith("BEGIN"):
+            return D1Cursor()
+        response = self.http.post(
+            self.url,
+            headers={"X-App-Secret": self.token,
+                     "Content-Type": "application/json"},
+            json={"sql": sql, "params": list(params or [])}, timeout=30
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not payload.get("success"):
+            raise RuntimeError(str(payload.get("errors") or "خطای Cloudflare D1"))
+        result = (payload.get("result") or [{}])[0]
+        if not result.get("success", True):
+            raise RuntimeError(str(result.get("error") or "خطای اجرای پرس‌وجوی D1"))
+        return D1Cursor(result.get("results") or [], result.get("meta") or {})
+    def executescript(self, script):
+        for statement in script.split(";"):
+            if statement.strip():
+                self.execute(statement)
+    def commit(self):
+        # هر دستور D1 از طریق API مستقل ثبت می‌شود.
+        return None
+    def rollback(self):
+        return None
+    def close(self):
+        self.http.close()
+
+
 def db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys=ON")
+        if USE_D1:
+            g.db = D1Connection()
+        else:
+            g.db = sqlite3.connect(DB_PATH)
+            g.db.row_factory = sqlite3.Row
+            g.db.execute("PRAGMA foreign_keys=ON")
     return g.db
 
 
@@ -45,8 +127,9 @@ def close_db(error=None):
 
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA foreign_keys=ON")
+    conn = D1Connection() if USE_D1 else sqlite3.connect(DB_PATH)
+    if not USE_D1:
+        conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS users(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -55,16 +138,15 @@ def init_db():
         full_name TEXT NOT NULL,
         role TEXT NOT NULL,
         student_id INTEGER REFERENCES users(id),
+        phone TEXT DEFAULT '',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
-
     CREATE TABLE IF NOT EXISTS teacher_codes(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         code TEXT UNIQUE NOT NULL,
         used INTEGER DEFAULT 0,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
-
     CREATE TABLE IF NOT EXISTS grades(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         student_id INTEGER NOT NULL REFERENCES users(id),
@@ -74,7 +156,6 @@ def init_db():
         note TEXT DEFAULT '',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
-
     CREATE TABLE IF NOT EXISTS attendance(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         student_id INTEGER NOT NULL REFERENCES users(id),
@@ -84,7 +165,6 @@ def init_db():
         note TEXT DEFAULT '',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
-
     CREATE TABLE IF NOT EXISTS news(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         author_id INTEGER NOT NULL REFERENCES users(id),
@@ -92,16 +172,23 @@ def init_db():
         body TEXT NOT NULL,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
-
-    CREATE INDEX IF NOT EXISTS idx_grades_student
-    ON grades(student_id);
-
-    CREATE INDEX IF NOT EXISTS idx_attendance_student
-    ON attendance(student_id);
+    CREATE TABLE IF NOT EXISTS uploads(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_id INTEGER NOT NULL REFERENCES users(id),
+        filename TEXT NOT NULL,
+        object_key TEXT UNIQUE NOT NULL,
+        content_type TEXT NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_grades_student ON grades(student_id);
+    CREATE INDEX IF NOT EXISTS idx_attendance_student ON attendance(student_id);
+    CREATE INDEX IF NOT EXISTS idx_uploads_owner ON uploads(owner_id);
     """)
-
-    # مدیر پیش‌فرض ساخته نمی‌شود؛ اولین حساب از مسیر /setup مدیر خواهد شد.
-
+    # ارتقای امن جدول قدیمی users برای افزودن شماره تماس
+    try:
+        conn.execute("ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''")
+    except Exception:
+        pass  # ستون از قبل وجود دارد.
     conn.commit()
     conn.close()
 
@@ -227,6 +314,7 @@ table{font-size:11px}th,td{padding:8px}
 <nav>
 {% if user %}
 <a href="{{ url_for('dashboard') }}">داشبورد</a>
+    <a href="{{ url_for('media_page') }}">رسانه‌ها</a>
 <a href="{{ url_for('change_password') }}">تغییر رمز</a>
 <a href="{{ url_for('logout') }}">خروج</a>
 {% else %}
@@ -341,7 +429,7 @@ def setup():
                 )
                 conn.commit()
                 session.clear()
-                session["uid"] = cur.lastrowid
+                session["uid"] = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()["id"]
                 session["csrf"] = secrets.token_hex(32)
                 flash("حساب مدیر با موفقیت ساخته شد.")
                 return redirect(url_for("dashboard"))
@@ -422,6 +510,7 @@ def users():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         role = request.form.get("role", "")
+        phone = request.form.get("phone", "").strip()[:30]
         linked = request.form.get("student_id", "").strip()
 
         if not name or not username or len(password) < 10 or role not in ROLES:
@@ -440,10 +529,10 @@ def users():
 
             try:
                 conn.execute(
-                    """INSERT INTO users(username,password,full_name,role,student_id)
-                    VALUES(?,?,?,?,?)""",
+                    """INSERT INTO users(username,password,full_name,role,student_id,phone)
+                    VALUES(?,?,?,?,?,?)""",
                     (username, generate_password_hash(password),
-                     name, role, student_id)
+                     name, role, student_id, phone)
                 )
                 conn.commit()
                 flash("حساب کاربری ساخته شد.")
@@ -467,6 +556,7 @@ def users():
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>نام کامل</label><input name="full_name" required>
     <label>نام کاربری</label><input name="username" required>
+    <label>شماره تماس (اختیاری)</label><input name="phone" type="tel" maxlength="30">
     <label>رمز اولیه (حداقل ۱۰ نویسه)</label>
     <input name="password" type="password" minlength="10" required>
     <label>نقش</label>
@@ -526,6 +616,7 @@ def teacher_register():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
         code = request.form.get("code", "").strip()
+        phone = request.form.get("phone", "").strip()[:30]
 
         c = conn.execute(
             "SELECT * FROM teacher_codes WHERE code=? AND used=0",
@@ -539,9 +630,9 @@ def teacher_register():
         else:
             try:
                 conn.execute(
-                    """INSERT INTO users(username,password,full_name,role)
-                    VALUES(?,?,?,'teacher')""",
-                    (username, generate_password_hash(password), name)
+                    """INSERT INTO users(username,password,full_name,role,phone)
+                    VALUES(?,?,?,'teacher',?)""",
+                    (username, generate_password_hash(password), name, phone)
                 )
                 conn.execute(
                     "UPDATE teacher_codes SET used=1 WHERE id=?",
@@ -560,6 +651,7 @@ def teacher_register():
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <label>نام کامل</label><input name="full_name" required>
     <label>نام کاربری</label><input name="username" required>
+    <label>شماره تماس (اختیاری)</label><input name="phone" type="tel" maxlength="30">
     <label>رمز عبور (حداقل ۱۰ نویسه)</label>
     <input name="password" type="password" minlength="10" required>
     <label>کد مدیر</label><input name="code" required>
@@ -746,6 +838,104 @@ def news_page():
     """, news=news_html())
 
 
+# ---------------- بارگذاری و نمایش فایل‌ها در Cloudflare R2 ----------------
+def r2_client():
+    required = ["R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET"]
+    missing = [key for key in required if not os.environ.get(key)]
+    if missing:
+        raise RuntimeError("تنظیمات فضای فایل کامل نیست: " + ", ".join(missing))
+    return boto3.client(
+        "s3",
+        endpoint_url="https://" + os.environ["R2_ACCOUNT_ID"] + ".r2.cloudflarestorage.com",
+        aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+        aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+        region_name="auto", config=Config(signature_version="s3v4")
+    )
+
+
+@app.route("/media", methods=["GET", "POST"])
+@login_required()
+def media_page():
+    if request.method == "POST":
+        if get_user()["role"] not in ("admin", "teacher", "supervisor"):
+            abort(403)
+        uploaded = request.files.get("file")
+        if not uploaded or not uploaded.filename:
+            flash("ابتدا یک فایل انتخاب کن.")
+            return redirect(url_for("media_page"))
+        content_type = (uploaded.mimetype or "").lower()
+        if content_type not in ALLOWED_MIME_TYPES:
+            flash("فقط عکس، ویدیو و فایل صوتی با فرمت‌های مجاز قابل بارگذاری است.")
+            return redirect(url_for("media_page"))
+        filename = secure_filename(uploaded.filename)[:150] or "media-file"
+        object_key = "school-media/" + uuid.uuid4().hex
+        try:
+            storage = r2_client()
+            storage.upload_fileobj(
+                uploaded, os.environ["R2_BUCKET"], object_key,
+                ExtraArgs={"ContentType": content_type}
+            )
+            db().execute(
+                "INSERT INTO uploads(owner_id,filename,object_key,content_type) VALUES(?,?,?,?)",
+                (get_user()["id"], filename, object_key, content_type)
+            )
+            db().commit()
+            flash("فایل با موفقیت بارگذاری شد.")
+        except Exception:
+            app.logger.exception("Media upload failed")
+            flash("بارگذاری انجام نشد. تنظیمات R2 را در Render بررسی کن.")
+        return redirect(url_for("media_page"))
+
+    items = db().execute(
+        """SELECT uploads.*,users.full_name AS owner_name
+        FROM uploads JOIN users ON users.id=uploads.owner_id
+        ORDER BY uploads.id DESC LIMIT 100"""
+    ).fetchall()
+    return render("رسانه‌های مدرسه", """
+    <div class="hero"><h1>رسانه‌های مدرسه</h1>
+    <p>عکس، ویدیو و فایل صوتی</p></div>
+    {% if user.role in ['admin','teacher','supervisor'] %}
+    <div class="card"><h2>بارگذاری فایل جدید</h2>
+    <form method="post" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>انتخاب عکس، ویدیو یا ویس (حداکثر ۱۰۰ مگابایت)</label>
+    <input type="file" name="file" accept="image/*,video/mp4,video/webm,video/quicktime,audio/*" required>
+    <button>بارگذاری</button></form></div>
+    {% endif %}
+    <div class="card"><h2>فایل‌های بارگذاری‌شده</h2>
+    {% for item in items %}
+      <article style="padding:12px 0;border-bottom:1px solid #eee">
+      <strong>{{ item.filename }}</strong>
+      <p class="muted">بارگذار: {{ item.owner_name }} | {{ item.created_at }}</p>
+      {% if item.content_type.startswith('image/') %}
+        <img src="{{ url_for('media_file', file_id=item.id) }}" alt="{{ item.filename }}" style="max-width:100%;max-height:360px;border-radius:12px">
+      {% elif item.content_type.startswith('video/') %}
+        <video controls preload="metadata" style="width:100%;max-height:360px"><source src="{{ url_for('media_file', file_id=item.id) }}" type="{{ item.content_type }}"></video>
+      {% elif item.content_type.startswith('audio/') %}
+        <audio controls preload="none" style="width:100%"><source src="{{ url_for('media_file', file_id=item.id) }}" type="{{ item.content_type }}"></audio>
+      {% endif %}</article>
+    {% else %}<p>هنوز فایلی بارگذاری نشده است.</p>{% endfor %}
+    </div>
+    """, items=items)
+
+
+@app.route("/media/file/<int:file_id>")
+@login_required()
+def media_file(file_id):
+    item = db().execute("SELECT * FROM uploads WHERE id=?", (file_id,)).fetchone()
+    if not item:
+        abort(404)
+    try:
+        obj = r2_client().get_object(Bucket=os.environ["R2_BUCKET"], Key=item["object_key"])
+        data = obj["Body"].read()
+        return send_file(io.BytesIO(data), mimetype=item["content_type"],
+                         download_name=item["filename"], as_attachment=False,
+                         max_age=0)
+    except Exception:
+        app.logger.exception("Media download failed")
+        abort(404)
+
+
 # ---------------- داشبورد ----------------
 
 @app.route("/dashboard")
@@ -839,6 +1029,11 @@ def forbidden(error):
         "<div class='card'><h2>اجازه دسترسی به این بخش را نداری.</h2></div>"), 403
 
 
+@app.errorhandler(413)
+def file_too_large(error):
+    return render("حجم فایل زیاد است", "<div class='card'><h2>حجم فایل باید کمتر از ۱۰۰ مگابایت باشد.</h2></div>"), 413
+
+
 @app.errorhandler(404)
 def not_found(error):
     return render("صفحه پیدا نشد",
@@ -850,4 +1045,4 @@ init_db()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "8000"))
-    app.run(host="127.0.0.1", port=port, debug=False)
+    app.run(host="0.0.0.0", port=port, debug=False)
